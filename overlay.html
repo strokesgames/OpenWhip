@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; media-src 'self'">
 <style>
   * { margin: 0; padding: 0; cursor: none; }
   html, body { overflow: hidden; background: transparent; width: 100%; height: 100%; }
@@ -72,7 +74,16 @@ const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
 let W, H;
 
-function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+function resize() {
+  const dpr = window.devicePixelRatio || 1; // sharp lines on scaled displays
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
 resize();
 window.addEventListener('resize', resize);
 
@@ -84,6 +95,13 @@ let lastCrackTime = 0;
 let whipSpawnTime = 0;
 let handleAngle = P.baseTargetAngle;
 let handleAngVel = 0;
+let soundOn = true;
+let volume = 0.8;
+let total = 0;
+let sparks = [];
+let shouts = [];
+let status = null;
+let lastCrackPoint = { x: 0, y: 0 };
 
 const WHIP_CRACK_SOUNDS = ['sounds/A.mp3', 'sounds/B.mp3', 'sounds/C.mp3', 'sounds/D.mp3', 'sounds/E.mp3'];
 
@@ -161,10 +179,66 @@ const wrapPi = a => {
 };
 
 function playCrackSound() {
-  if (!WHIP_CRACK_SOUNDS.length) return;
+  if (!soundOn) return;
   const src = WHIP_CRACK_SOUNDS[Math.floor(Math.random() * WHIP_CRACK_SOUNDS.length)];
   const a = new Audio(src);
+  a.volume = volume;
   a.play().catch(() => {});
+}
+
+// ── Effects ─────────────────────────────────────────────────────────────────
+function addSparks(x, y) {
+  for (let i = 0; i < 18; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 3 + Math.random() * 9;
+    sparks.push({ x, y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, life: 1 });
+  }
+}
+
+function updateEffects() {
+  for (const s of sparks) {
+    s.x += s.vx; s.y += s.vy;
+    s.vx *= 0.9; s.vy = s.vy * 0.9 + 0.3;
+    s.life -= 0.05;
+  }
+  sparks = sparks.filter(s => s.life > 0);
+  for (const t of shouts) { t.y -= 1.2; t.life -= 0.014; }
+  shouts = shouts.filter(t => t.life > 0);
+  if (status && (status.life -= 0.006) <= 0) status = null;
+}
+
+function outlinedText(text, x, y, size, color) {
+  ctx.font = `900 ${size}px system-ui, sans-serif`;
+  const half = Math.min(ctx.measureText(text).width / 2 + 8, W / 2);
+  x = clamp(x, half, W - half);
+  ctx.textAlign = 'center';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = size / 5;
+  ctx.strokeStyle = '#111';
+  ctx.strokeText(text, x, y);
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+}
+
+function drawEffects() {
+  ctx.lineCap = 'round';
+  ctx.lineWidth = 3;
+  for (const s of sparks) {
+    ctx.strokeStyle = `rgba(255, 190, 40, ${s.life})`;
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y);
+    ctx.lineTo(s.x - s.vx * 2, s.y - s.vy * 2);
+    ctx.stroke();
+  }
+  for (const t of shouts) {
+    ctx.globalAlpha = Math.min(1, t.life * 2);
+    outlinedText(t.text, t.x, t.y, 34, '#ffd23f');
+  }
+  if (status) {
+    ctx.globalAlpha = Math.min(1, status.life * 3);
+    outlinedText(status.text, W / 2, 56, 20, '#fff');
+  }
+  ctx.globalAlpha = 1;
 }
 
 function updateHandleAim() {
@@ -361,6 +435,8 @@ function update() {
     const now = Date.now();
     if (now - whipSpawnTime >= P.firstCrackGraceMs && now - lastCrackTime > P.crackCooldownMs) {
       lastCrackTime = now;
+      lastCrackPoint = { x: tip.x, y: tip.y };
+      addSparks(tip.x, tip.y);
       playCrackSound();
       window.bridge.whipCrack();
     }
@@ -370,7 +446,6 @@ function update() {
   if (dropping && whip.every(p => p.y > H + 60)) {
     whip = null;
     dropping = false;
-    window.bridge.hideOverlay();
   }
   prevMouseX = mouseX;
   prevMouseY = mouseY;
@@ -425,29 +500,65 @@ function draw() {
     ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
     ctx.stroke();
   }
+  drawEffects();
 }
 
 // ── Main loop ───────────────────────────────────────────────────────────────
-function loop() {
-  update();
+// Physics runs at a fixed 60 steps a second so the whip feels the same on any monitor.
+const STEP_MS = 1000 / 60;
+let running = false;
+let last = 0;
+let pending = 0;
+
+function loop(time) {
+  pending = Math.min(pending + time - last, STEP_MS * 4);
+  last = time;
+  while (pending >= STEP_MS) {
+    update();
+    updateEffects();
+    pending -= STEP_MS;
+  }
   draw();
-  requestAnimationFrame(loop);
+  if (whip) return requestAnimationFrame(loop);
+  // Whip is gone: blank the canvas, stop spinning and hide the window.
+  running = false;
+  sparks = [];
+  shouts = [];
+  status = null;
+  ctx.clearRect(0, 0, W, H);
+  window.bridge.hideOverlay();
 }
-loop();
 
 // ── IPC from main process ───────────────────────────────────────────────────
-window.bridge.onSpawnWhip(() => {
-  whip = spawnWhip(mouseX || W / 2, mouseY || H / 2);
-  dropping = false;
-  prevMouseX = mouseX;
-  prevMouseY = mouseY;
+window.bridge.onSpawnWhip(opts => {
+  resize();
+  mouseX = prevMouseX = opts.x;
+  mouseY = prevMouseY = opts.y;
+  soundOn = opts.sound;
+  volume = opts.volume;
+  total = opts.total;
+  whip = spawnWhip(mouseX, mouseY);
   handleAngle = P.baseTargetAngle;
   handleAngVel = 0;
+  if (!running) {
+    running = true;
+    pending = 0;
+    last = performance.now();
+    requestAnimationFrame(loop);
+  }
 });
 
 window.bridge.onDropWhip(() => {
   if (whip && !dropping) dropping = true;
 });
+
+window.bridge.onHit(({ phrase, total: count }) => {
+  total = count;
+  shouts.push({ text: phrase, x: lastCrackPoint.x, y: Math.max(90, lastCrackPoint.y), life: 1 });
+  status = { text: `Whips delivered: ${total}`, life: 0.6 };
+});
+
+window.bridge.onStatus(text => { status = { text, life: 1 }; });
 
 </script>
 </body>

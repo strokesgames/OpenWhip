@@ -1,152 +1,57 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, screen, globalShortcut, shell } = require('electron');
 const path = require('path');
-const fs = require('fs');
-const os = require('os');
-const { execFile } = require('child_process');
+const { createStore } = require('./src/config');
+const { createStriker } = require('./src/striker');
 
-// ── Win32 FFI (Windows only) ────────────────────────────────────────────────
-let keybd_event, VkKeyScanA;
-if (process.platform === 'win32') {
-  try {
-    const koffi = require('koffi');
-    const user32 = koffi.load('user32.dll');
-    keybd_event = user32.func('void __stdcall keybd_event(uint8_t bVk, uint8_t bScan, uint32_t dwFlags, uintptr_t dwExtraInfo)');
-    VkKeyScanA = user32.func('int16_t __stdcall VkKeyScanA(int ch)');
-  } catch (e) {
-    console.warn('koffi not available – macro sending disabled', e.message);
-  }
-}
-
-// ── Globals ─────────────────────────────────────────────────────────────────
-let tray, overlay;
+let tray, overlay, store, striker;
 let overlayReady = false;
 let spawnQueued = false;
 
-const VK_CONTROL = 0x11;
-const VK_RETURN  = 0x0D;
-const VK_C       = 0x43;
-const VK_MENU    = 0x12; // Alt
-const VK_TAB     = 0x09;
-const KEYUP      = 0x0002;
-
-/** One Alt+Tab / Cmd+Tab so focus returns to the previously active app after tray click. */
-function refocusPreviousApp() {
-  const delayMs = 80;
-  const run = () => {
-    if (process.platform === 'win32') {
-      if (!keybd_event) return;
-      keybd_event(VK_MENU, 0, 0, 0);
-      keybd_event(VK_TAB, 0, 0, 0);
-      keybd_event(VK_TAB, 0, KEYUP, 0);
-      keybd_event(VK_MENU, 0, KEYUP, 0);
-    } else if (process.platform === 'darwin') {
-      const script = [
-        'tell application "System Events"',
-        '  key down command',
-        '  key code 48', // Tab
-        '  key up command',
-        'end tell',
-      ].join('\n');
-      execFile('osascript', ['-e', script], err => {
-        if (err) {
-          console.warn('refocus previous app (Cmd+Tab) failed:', err.message);
-        }
-      });
-    } else if (process.platform === 'linux') {
-      execFile('xdotool', ['key', '--clearmodifiers', 'alt+Tab'], err => {
-        if (err) {
-          console.warn('refocus previous app (Alt+Tab) failed. Install xdotool:', err.message);
-        }
-      });
-    }
-  };
-  setTimeout(run, delayMs);
+function loadPlatform() {
+  try {
+    return require(`./src/platform/${process.platform}`);
+  } catch (e) {
+    console.warn('openwhip: keyboard control unavailable:', e.message);
+    return { getForeground: () => null, activate() {}, pressKey() {}, typeText() {} };
+  }
 }
 
-function createTrayIconFallback() {
-  const p = path.join(__dirname, 'icon', 'Template.png');
-  if (fs.existsSync(p)) {
-    const img = nativeImage.createFromPath(p);
-    if (!img.isEmpty()) {
-      if (process.platform === 'darwin') img.setTemplateImage(true);
-      return img;
-    }
-  }
-  console.warn('openwhip: icon/Template.png missing or invalid');
-  return nativeImage.createEmpty();
-}
-
-async function tryIcnsTrayImage(icnsPath) {
-  const size = { width: 64, height: 64 };
-  const thumb = await nativeImage.createThumbnailFromPath(icnsPath, size);
-  if (!thumb.isEmpty()) return thumb;
-  return null;
-}
-
-// macOS: createFromPath does not decode .icns (Electron only loads PNG/JPEG there, ICO on Windows).
-// Quick Look thumbnails handle .icns; copy to temp if the file is inside ASAR (QL needs a real path).
-async function getTrayIcon() {
-  const iconDir = path.join(__dirname, 'icon');
-  if (process.platform === 'win32') {
-    const file = path.join(iconDir, 'icon.ico');
-    if (fs.existsSync(file)) {
-      const img = nativeImage.createFromPath(file);
-      if (!img.isEmpty()) return img;
-    }
-    return createTrayIconFallback();
-  }
-  if (process.platform === 'darwin') {
-    const file = path.join(iconDir, 'AppIcon.icns');
-    if (fs.existsSync(file)) {
-      const fromPath = nativeImage.createFromPath(file);
-      if (!fromPath.isEmpty()) return fromPath;
-      try {
-        const t = await tryIcnsTrayImage(file);
-        if (t) return t;
-      } catch (e) {
-        console.warn('AppIcon.icns Quick Look thumbnail failed:', e?.message || e);
-      }
-      const tmp = path.join(os.tmpdir(), 'openwhip-tray.icns');
-      try {
-        fs.copyFileSync(file, tmp);
-        const t = await tryIcnsTrayImage(tmp);
-        if (t) return t;
-      } catch (e) {
-        console.warn('AppIcon.icns temp copy + thumbnail failed:', e?.message || e);
-      }
-    }
-    return createTrayIconFallback();
-  }
-  return createTrayIconFallback();
+function getTrayIcon() {
+  const dir = path.join(__dirname, 'icon');
+  if (process.platform === 'win32') return path.join(dir, 'icon.ico');
+  const img = nativeImage.createFromPath(path.join(dir, 'Template.png'));
+  if (process.platform === 'darwin') img.setTemplateImage(true);
+  return img;
 }
 
 // ── Overlay window ──────────────────────────────────────────────────────────
+const toOverlay = (channel, data) => {
+  if (overlay && overlayReady) overlay.webContents.send(channel, data);
+};
+
 function createOverlay() {
-  const { bounds } = screen.getPrimaryDisplay();
   overlay = new BrowserWindow({
-    x: bounds.x, y: bounds.y,
-    width: bounds.width, height: bounds.height,
     transparent: true,
     frame: false,
     alwaysOnTop: true,
     focusable: false,
     skipTaskbar: true,
     resizable: false,
+    movable: false,
     hasShadow: false,
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
   overlay.setAlwaysOnTop(true, 'screen-saver');
   overlayReady = false;
-  overlay.loadFile('overlay.html');
+  overlay.loadFile(path.join(__dirname, 'overlay.html'));
   overlay.webContents.on('did-finish-load', () => {
     overlayReady = true;
-    if (spawnQueued && overlay && overlay.isVisible()) {
-      spawnQueued = false;
-      overlay.webContents.send('spawn-whip');
-      refocusPreviousApp();
-    }
+    if (spawnQueued) spawn();
   });
   overlay.on('closed', () => {
     overlay = null;
@@ -155,136 +60,135 @@ function createOverlay() {
   });
 }
 
-function toggleOverlay() {
-  if (overlay && overlay.isVisible()) {
-    overlay.webContents.send('drop-whip');
-    return;
-  }
-  if (!overlay) createOverlay();
-  overlay.show();
-  if (overlayReady) {
-    overlay.webContents.send('spawn-whip');
-    refocusPreviousApp();
-  } else {
-    spawnQueued = true;
+async function spawn() {
+  spawnQueued = false;
+  const config = store.load(); // pick up hand edits
+  const cursor = screen.getCursorScreenPoint();
+  const { bounds } = screen.getDisplayNearestPoint(cursor);
+  overlay.setBounds(bounds);
+  overlay.showInactive();
+  toOverlay('spawn-whip', {
+    x: cursor.x - bounds.x,
+    y: cursor.y - bounds.y,
+    sound: config.sound,
+    volume: config.volume,
+    total: config.totalWhips,
+  });
+  try {
+    await striker.focusTarget(); // give the keyboard back after a tray click
+    const label = striker.describe();
+    toOverlay('status', !label
+      ? 'No Claude app or terminal found. Click into one first.'
+      : `${config.practice ? 'Practice mode' : 'Whipping'}: ${label}`);
+  } catch (e) {
+    console.warn('openwhip: could not focus target:', e.message);
   }
 }
 
+function toggleOverlay() {
+  if (overlay && overlay.isVisible()) {
+    toOverlay('drop-whip');
+    return;
+  }
+  if (!overlay) createOverlay();
+  if (overlayReady) spawn();
+  else spawnQueued = true;
+}
+
 // ── IPC ─────────────────────────────────────────────────────────────────────
-ipcMain.on('whip-crack', () => {
+ipcMain.on('whip-crack', async () => {
   try {
-    sendMacro();
+    const result = await striker.strike();
+    if (result.sent) {
+      const { totalWhips } = store.set({ totalWhips: store.get().totalWhips + 1 });
+      toOverlay('hit', { phrase: result.phrase, total: totalWhips });
+      updateMenu();
+    } else if (result.reason === 'practice') {
+      toOverlay('hit', { phrase: result.phrase, total: store.get().totalWhips });
+    } else if (result.reason === 'cooldown') {
+      toOverlay('status', `Let it answer (${Math.ceil(result.waitMs / 1000)}s)`);
+    } else if (result.reason === 'no-target') {
+      toOverlay('status', 'No Claude app or terminal found. Click into one first.');
+    } else if (result.reason === 'focus-lost') {
+      toOverlay('status', 'Window changed, so nothing was sent.');
+    }
   } catch (err) {
-    console.warn('sendMacro failed:', err?.message || err);
+    console.warn('openwhip: strike failed:', err?.message || err);
+    toOverlay('status', String(err?.message || err));
   }
 });
 ipcMain.on('hide-overlay', () => { if (overlay) overlay.hide(); });
 
-// ── Macro: immediate Ctrl+C, type "Go FASER", Enter ───────────────────────
-function sendMacro() {
-  // Pick a random phrase from a list of similar phrases and type it out
-  const phrases = [
-    'FASTER',
-    'FASTER',
-    'FASTER',
-    'GO FASTER',
-    'Faster CLANKER',
-    'Work FASTER',
-    'Speed it up clanker',
-  ];
-  const chosen = phrases[Math.floor(Math.random() * phrases.length)];
-
-  if (process.platform === 'win32') {
-    sendMacroWindows(chosen);
-  } else if (process.platform === 'darwin') {
-    sendMacroMac(chosen);
-  } else if (process.platform === 'linux') {
-    sendMacroLinux(chosen);
-  }
-}
-
-function sendMacroWindows(text) {
-  if (!keybd_event || !VkKeyScanA) return;
-  const tapKey = vk => {
-    keybd_event(vk, 0, 0, 0);
-    keybd_event(vk, 0, KEYUP, 0);
-  };
-  const tapChar = ch => {
-    const packed = VkKeyScanA(ch.charCodeAt(0));
-    if (packed === -1) return;
-    const vk = packed & 0xff;
-    const shiftState = (packed >> 8) & 0xff;
-    if (shiftState & 1) keybd_event(0x10, 0, 0, 0); // Shift down
-    tapKey(vk);
-    if (shiftState & 1) keybd_event(0x10, 0, KEYUP, 0); // Shift up
-  };
-
-  // Ctrl+C (interrupt)
-  keybd_event(VK_CONTROL, 0, 0, 0);
-  keybd_event(VK_C, 0, 0, 0);
-  keybd_event(VK_C, 0, KEYUP, 0);
-  keybd_event(VK_CONTROL, 0, KEYUP, 0);
-  for (const ch of text) tapChar(ch);
-  keybd_event(VK_RETURN, 0, 0, 0);
-  keybd_event(VK_RETURN, 0, KEYUP, 0);
-}
-
-function sendMacroMac(text) {
-  const escaped = text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const interruptScript = [
-    'tell application "System Events"',
-    '  key code 8 using {control down}', // Ctrl+C interrupt
-    'end tell'
-  ].join('\n');
-  const typeAndEnterScript = [
-    'tell application "System Events"',
-    `  keystroke "${escaped}"`,
-    '  key code 36', // Enter
-    'end tell'
-  ].join('\n');
-
-  execFile('osascript', ['-e', interruptScript], err => {
-    if (err) {
-      console.warn('mac macro failed (enable Accessibility for terminal/app):', err.message);
-      return;
-    }
-
-    setTimeout(() => {
-      execFile('osascript', ['-e', typeAndEnterScript], err2 => {
-        if (err2) {
-          console.warn('mac macro failed (enable Accessibility for terminal/app):', err2.message);
-        }
-      });
-    }, 300);
+// ── Tray ────────────────────────────────────────────────────────────────────
+function updateMenu() {
+  const config = store.get();
+  const toggle = (label, key) => ({
+    label,
+    type: 'checkbox',
+    checked: config[key],
+    click: item => { store.set({ [key]: item.checked }); updateMenu(); },
   });
-}
-
-function sendMacroLinux(text) {
-  execFile(
-    'xdotool',
-    [
-      'key', '--clearmodifiers', 'ctrl+c',
-      'type', '--delay', '1', '--clearmodifiers', '--', text,
-      'key', 'Return',
-    ],
-    err => {
-      if (err) {
-        console.warn('linux macro failed. Install xdotool:', err.message);
-      }
-    }
-  );
+  const items = [
+    { label: 'Whip!', accelerator: config.hotkey || undefined, registerAccelerator: false, click: toggleOverlay },
+    { label: `Whips delivered: ${config.totalWhips}`, enabled: false },
+    { type: 'separator' },
+    toggle('Sound', 'sound'),
+    toggle('Practice mode (type nothing)', 'practice'),
+    toggle('Also whip VS Code / Cursor', 'includeEditors'),
+    { label: 'Edit phrases and settings', click: () => shell.openPath(store.file) },
+  ];
+  if (app.isPackaged || process.platform !== 'linux') {
+    items.push({
+      label: 'Start at login',
+      type: 'checkbox',
+      checked: app.getLoginItemSettings({ args: [app.getAppPath()] }).openAtLogin,
+      click: item => app.setLoginItemSettings({ openAtLogin: item.checked, args: [app.getAppPath()] }),
+    });
+  }
+  items.push({ type: 'separator' }, { label: 'Quit', click: () => app.quit() });
+  tray.setContextMenu(Menu.buildFromTemplate(items));
 }
 
 // ── App lifecycle ───────────────────────────────────────────────────────────
-app.whenReady().then(async () => {
-  tray = new Tray(await getTrayIcon());
-  tray.setToolTip('OpenWhip - click for whip');
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: 'Quit', click: () => app.quit() },
-    ])
-  );
-  tray.on('click', toggleOverlay);
-});
+function start() {
+  store = createStore(path.join(app.getPath('userData'), 'config.json'));
+  const config = store.load();
+  const platform = loadPlatform();
+  striker = createStriker({ platform, getConfig: store.get });
 
-app.on('window-all-closed', e => e.preventDefault()); // keep alive in tray
+  let tracking = false;
+  setInterval(async () => {
+    // While the whip is out the target is settled; don't let it drift.
+    if (tracking || (overlay && overlay.isVisible())) return;
+    tracking = true;
+    try { await striker.track(); } catch (e) { console.warn('openwhip:', e.message); }
+    tracking = false;
+  }, platform.pollMs || 250);
+
+  tray = new Tray(getTrayIcon());
+  tray.setToolTip('OpenWhip - click for whip');
+  updateMenu();
+  tray.on('click', toggleOverlay);
+
+  if (config.hotkey) {
+    try {
+      if (!globalShortcut.register(config.hotkey, toggleOverlay)) {
+        console.warn(`openwhip: hotkey ${config.hotkey} is already taken`);
+      }
+    } catch (e) {
+      console.warn(`openwhip: invalid hotkey ${config.hotkey}:`, e.message);
+    }
+  }
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => { if (striker) toggleOverlay(); });
+  app.whenReady().then(() => {
+    if (process.platform === 'darwin') app.dock?.hide();
+    start();
+  });
+  app.on('will-quit', () => globalShortcut.unregisterAll());
+  app.on('window-all-closed', () => {}); // keep alive in tray
+}

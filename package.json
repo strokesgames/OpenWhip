@@ -1,6 +1,6 @@
 {
   "name": "openwhip",
-  "version": "1.1.0",
+  "version": "3.0.0",
   "description": "Whip Claude into shape",
   "license": "MIT",
   "main": "main.js",
@@ -24,29 +24,27 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/GitFrog1111/OpenWhip.git"
+    "url": "git+https://github.com/strokesgames/OpenWhip.git"
   },
-  "bugs": {
-    "url": "https://github.com/GitFrog1111/OpenWhip/issues"
-  },
-  "homepage": "https://github.com/GitFrog1111/OpenWhip#readme",
+  "homepage": "https://github.com/strokesgames/OpenWhip#readme",
   "files": [
     "main.js",
     "preload.js",
     "overlay.html",
+    "src",
     "sounds",
     "icon",
-    "bin/openwhip.js",
-    "bin/badclaude.js",
+    "bin",
     "README.md"
   ],
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
-    "pack": "npm pack"
+    "pack": "npm pack",
+    "test": "node --test test/core.test.js"
   },
   "dependencies": {
-    "electron": "^33.0.0",
-    "koffi": "^2.9.0"
+    "electron": "^39.8.10",
+    "koffi": "^2.16.4"
   }
 }
